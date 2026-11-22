@@ -8,7 +8,7 @@ Query basic information about Minecraft servers via
 ```ts
 import { serverListPing } from "jsr:@ud2/server-list-ping";
 
-const status = await serverListPing({ hostname: "127.0.0.1" });
+const status = await serverListPing({ host: "127.0.0.1" });
 console.log(status);
 ```
 

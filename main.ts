@@ -1,101 +1,34 @@
-#!/usr/bin/env -S deno serve --allow-import=jsr.io:443 --allow-net
+#!/usr/bin/env -S deno serve --allow-import=jsr.io:443 --allow-net --allow-sys=networkInterfaces
 
 import { serverListPing } from "./mod.ts";
+import { parseServerAddress, type ServerAddress } from "./server_address.ts";
 
 const integerRE = /^-?\d+$/;
 const unsignedIntegerRE = /^\d+$/;
-const bracketedHostRE = /^\[([^:\]]*:[^\]]*)](?::(\d*))?$/;
-
-function parseAddr(input: string): {
-  hostname: string;
-  port: number | undefined;
-  properties: Record<string, string>;
-} | null {
-  // deno-lint-ignore ban-types
-  const properties: Record<string, string> = { __proto__: null } as {};
-  const queryStart = input.lastIndexOf("?");
-  if (queryStart !== -1) {
-    const props = new URLSearchParams(input.substring(queryStart));
-    for (const [name, value] of props) {
-      properties[name] = value;
-    }
-    input = input.substring(0, queryStart);
-  }
-  const userEnd = input.indexOf("@");
-  if (userEnd !== -1) {
-    properties._id = input.substring(0, userEnd);
-    input = input.substring(userEnd + 1);
-  }
-  let hostname: string;
-  let portString: string | undefined;
-  if (input.startsWith("[")) {
-    const match = bracketedHostRE.exec(input);
-    if (!match) {
-      return null;
-    }
-    ({ 1: hostname, 2: portString } = match);
-  } else {
-    const parts = input.split(":", 3);
-    if (parts.length === 2) {
-      ({ 0: hostname, 1: portString } = parts);
-    } else {
-      hostname = input;
-    }
-  }
-  let port: number | undefined;
-  if (portString) {
-    if (!integerRE.test(portString)) {
-      return null;
-    }
-    port = Number(portString) || 0;
-    if (port < 0 || port > 65535) {
-      return null;
-    }
-  }
-  return { hostname, port, properties };
-}
-
 const defaultTimeout = 10000;
 const maxTimeout = 120000;
 const handler = async (
   signal: AbortSignal,
-  path: string,
+  origin: string,
   params: URLSearchParams,
 ) => {
-  let addr: string;
-  try {
-    addr = decodeURIComponent(path.substring(1));
-  } catch {
-    return new Response("Malformed URI", { status: 400 });
-  }
-  const parse = parseAddr(addr);
-  if (!parse) {
-    return new Response("Invalid address", { status: 400 });
-  }
-  const { hostname, port, properties } = parse;
-  if (!hostname) {
-    return new Response("Empty hostname", { status: 400 });
-  }
-  let timeout = defaultTimeout;
+  let address: ServerAddress | undefined;
   let protocol: number | undefined;
-  let ignoreSRV = false;
+  let timeout = defaultTimeout;
+  let ignoreSrv = false;
   for (const [name, value] of params) {
     switch (name) {
-      case "timeout":
-        if (!unsignedIntegerRE.test(value)) {
+      case "address": {
+        const result = parseServerAddress(value);
+        if (!result?.host) {
           return new Response(
-            `Value of parameter 'timeout' must be an unsigned integer; got '${value}'`,
+            `Invalid server address '${value}'`,
             { status: 400 },
           );
         }
-        timeout = Number(value);
-        if (timeout > maxTimeout) {
-          return new Response(
-            `Value of parameter 'timeout' must be no greater than ${maxTimeout}; got '${value}'`,
-            { status: 400 },
-          );
-        }
+        address = result;
         break;
+      }
       case "protocol":
         if (!integerRE.test(value)) {
           return new Response(
@@ -111,18 +44,39 @@ const handler = async (
           );
         }
         break;
+      case "timeout":
+        if (!unsignedIntegerRE.test(value)) {
+          return new Response(
+            `Value of parameter 'timeout' must be an unsigned integer; got '${value}'`,
+            { status: 400 },
+          );
+        }
+        timeout = Number(value);
+        if (timeout > maxTimeout) {
+          return new Response(
+            `Value of parameter 'timeout' must be no greater than ${maxTimeout}; got '${value}'`,
+            { status: 400 },
+          );
+        }
+        break;
       case "ignore-srv":
-        ignoreSRV = true;
+        ignoreSrv = true;
         break;
     }
   }
+  if (!address) {
+    return new Response(
+      `Usage: ${origin}/?address=:address[&protocol=:protocol][&timeout=:ms][&ignore-srv]`,
+    );
+  }
+  const { host, port, properties } = address;
   try {
     const json = await serverListPing({
-      hostname,
+      host,
       port,
       protocol,
       properties,
-      ignoreSRV,
+      ignoreSrv,
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
     return new Response(json, {
@@ -138,6 +92,7 @@ const handler = async (
     return new Response(`Request failed: ${e}`, { status: 502 });
   }
 };
+// biome-ignore lint/style/noDefaultExport: deno serve
 export default {
   async fetch(req) {
     if (!["GET", "HEAD"].includes(req.method)) {
@@ -146,17 +101,11 @@ export default {
         headers: { "connection": "close" },
       });
     }
-    if (req.headers.get("sec-fetch-dest") === "image") {
-      return new Response(null, {
-        status: 404,
-        headers: { "vary": "sec-fetch-dest" },
-      });
-    }
     const url = new URL(req.url);
-    if (url.pathname === "/") {
-      return new Response(`Usage: ${url.origin}/:address`);
+    if (url.pathname !== "/") {
+      return new Response(null, { status: 404 });
     }
-    const res = await handler(req.signal, url.pathname, url.searchParams);
+    const res = await handler(req.signal, url.origin, url.searchParams);
     res.headers.append("access-control-allow-origin", "*");
     res.headers.append("allow", "GET, HEAD");
     return res;

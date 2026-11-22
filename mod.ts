@@ -1,83 +1,12 @@
-import {
-  BufferedReadableStream,
-  BufferedWritableStream,
-  readFull,
-  readFullSync,
-  readUint8,
-  readVarUint32LESync,
-  Uint8ArrayReader,
-  Uint8ArrayWriter,
-  unexpectedEof,
-  writeInt16BESync,
-  writeVarUint32LE,
-  writeVarUint32LESync,
-} from "@ud2/binio";
+import { Buffer } from "node:buffer";
+import type { SrvRecord } from "node:dns";
+import { getServers, Resolver } from "node:dns/promises";
+import { Socket } from "node:net";
+import type { Readable, Writable } from "node:stream";
 
-import { deadline } from "./deadline.ts";
+import { deadlineWithResolvers } from "./deadline_with_resolvers.ts";
 
-const encoder = new TextEncoder();
-const lossyDecoder = new TextDecoder(undefined, { ignoreBOM: true });
-
-async function readVarUint21LE(
-  r: ReadableStreamBYOBReader,
-): Promise<number | null> {
-  let result = 0;
-  let len = 0;
-  for (;;) {
-    const b = await readUint8(r);
-    if (b === null) {
-      if (len > 0) {
-        unexpectedEof();
-      }
-      return null;
-    }
-    result |= (b & 0x7f) << (len * 7);
-    if (!(b & 0x80)) {
-      break;
-    }
-    if (++len === 3) {
-      throw new TypeError("Varint is too long");
-    }
-  }
-  return result;
-}
-
-function readStringSync(r: Uint8ArrayReader): string | null {
-  const len = readVarUint32LESync(r);
-  if (len === null) {
-    return null;
-  }
-  if (len === 0) {
-    return "";
-  }
-  const bytes = readFullSync(r, new Uint8Array(len)) ?? unexpectedEof();
-  return lossyDecoder.decode(bytes);
-}
-
-async function readPacket(
-  r: ReadableStreamBYOBReader,
-): Promise<Uint8ArrayReader> {
-  const len = await readVarUint21LE(r) ?? unexpectedEof();
-  const bytes = await readFull(r, new Uint8Array(len)) ?? unexpectedEof();
-  return new Uint8ArrayReader(bytes);
-}
-
-function writeStringSync(w: Uint8ArrayWriter, str: string): undefined {
-  const bytes = encoder.encode(str);
-  writeVarUint32LESync(w, bytes.length);
-  w.write(bytes);
-}
-
-async function writePacket(
-  w: WritableStreamDefaultWriter<Uint8Array<ArrayBuffer>>,
-  fn: (p: Uint8ArrayWriter) => unknown,
-): Promise<undefined> {
-  const packet = new Uint8ArrayWriter();
-  await fn(packet);
-  const bytes = packet.bytes;
-  await writeVarUint32LE(w, bytes.length);
-  await w.write(bytes);
-}
+const { clz32 } = Math;
 
 /** The default port of a Minecraft server. */
 export const DEFAULT_PORT = 25565;
@@ -85,7 +14,7 @@ export const DEFAULT_PORT = 25565;
 /** Options that can be passed to {@linkcode serverListPing}. */
 export interface ServerListPingOptions {
   /** The hostname or the IP address of the server. */
-  hostname: string;
+  host: string;
   /** The port of the server. Defaults to {@linkcode DEFAULT_PORT}. */
   port?: number | undefined;
   /**
@@ -94,9 +23,9 @@ export interface ServerListPingOptions {
    */
   protocol?: number | undefined;
   /** Additional parameters such as `_id`. */
-  properties?: Readonly<Record<string, string>> | undefined;
+  properties?: ReadonlyMap<string, string> | undefined;
   /** If `true`, do not resolve SRV records. */
-  ignoreSRV?: boolean | undefined;
+  ignoreSrv?: boolean | undefined;
   /** A signal to abort the query. */
   signal?: AbortSignal | undefined;
 }
@@ -108,31 +37,28 @@ export interface ServerListPingOptions {
  * @returns A {@linkcode Promise} that fulfills with the JSON response.
  *
  * @tags allow-net
+ * @tags allow-sys
  */
 export async function serverListPing(
   options: ServerListPingOptions,
 ): Promise<string> {
   let {
-    hostname,
+    host,
     port = DEFAULT_PORT,
     protocol = -1,
     properties,
-    ignoreSRV,
+    ignoreSrv,
     signal,
   } = options;
   const props = new URLSearchParams(properties);
-  if (!ignoreSRV) {
+  if (!ignoreSrv) {
     props.delete("_o");
     if (port === DEFAULT_PORT) {
       try {
-        const [record] = await Deno.resolveDns(
-          `_minecraft._tcp.${hostname}`,
-          "SRV",
-          { signal },
-        );
+        const [record] = await querySrv(signal, `_minecraft._tcp.${host}`);
         if (record) {
-          props.append("_o", `${hostname}:${port}`);
-          hostname = record.target;
+          props.append("_o", `${host}:${port}`);
+          host = record.name;
           port = record.port;
         }
       } catch {
@@ -140,27 +66,192 @@ export async function serverListPing(
       }
     }
   }
-  using conn = await Deno.connect({ hostname, port, signal });
-  const bufferedReadable = new BufferedReadableStream(conn.readable);
-  const bufferedWritable = new BufferedWritableStream(conn.writable);
-  return await deadline(signal, async () => {
-    const r = bufferedReadable.getReader({ mode: "byob" });
-    const w = bufferedWritable.getWriter();
-    await writePacket(w, (p) => {
-      writeVarUint32LESync(p, 0);
-      writeVarUint32LESync(p, protocol);
-      writeStringSync(p, props.size === 0 ? hostname : `${hostname}?${props}`);
-      writeInt16BESync(p, port);
-      writeVarUint32LESync(p, 1);
+  let intentHost = host;
+  if (props.size > 0) {
+    intentHost += `?${props.toString().replace(/=(?![^&])/g, "") || "="}`;
+  }
+  if (intentHost.length > 1024) {
+    throw new TypeError("Host is too long");
+  }
+  const socket = new Socket();
+  try {
+    return await deadlineWithResolvers(signal, (resolve, reject) => {
+      socket.once("error", reject);
+      socket.connect(port, host, async () => {
+        try {
+          sendRequest(socket, protocol, Buffer.from(intentHost), port);
+          resolve(await readStatusResponse(socket));
+        } catch (e) {
+          reject(e);
+        }
+      });
     });
-    await writePacket(w, (p) => {
-      writeVarUint32LESync(p, 0);
-    });
-    await w.write({ type: "flush" });
-    const rp = await readPacket(r);
-    if ((readVarUint32LESync(rp) ?? unexpectedEof()) !== 0) {
-      throw new TypeError("Expected to receive a status_response packet");
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function querySrv(
+  signal: AbortSignal | undefined,
+  name: string,
+): Promise<SrvRecord[]> {
+  const resolver = new Resolver();
+  resolver.setServers(getServers());
+  if (signal) {
+    signal.throwIfAborted();
+    const onAbort = () => resolver.cancel();
+    signal.addEventListener("abort", onAbort);
+    try {
+      return await resolver.resolveSrv(name);
+    } catch (e) {
+      if ((e as { code?: string }).code === "ECANCELLED") {
+        signal.throwIfAborted();
+      }
+      throw e;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
     }
-    return readStringSync(rp) ?? unexpectedEof();
+  }
+  return await resolver.resolveSrv(name);
+}
+
+function sendRequest(
+  writable: Writable,
+  protocol: number,
+  host: Buffer,
+  port: number,
+): undefined {
+  writeIntention(writable, protocol, host, port);
+  writeStatusRequest(writable);
+  writable.end();
+}
+
+function writeIntention(
+  writable: Writable,
+  protocol: number,
+  host: Buffer,
+  port: number,
+): undefined {
+  writable.write(leb128Encode(
+    leb128Length(0) + leb128Length(protocol) +
+      leb128Length(host.length) + host.length + 2 + leb128Length(1),
+  ));
+  writable.write(leb128Encode(0));
+  writable.write(leb128Encode(protocol));
+  writable.write(leb128Encode(host.length));
+  writable.write(host);
+  writable.write(be16Encode(port));
+  writable.write(leb128Encode(1));
+}
+
+function writeStatusRequest(writable: Writable): undefined {
+  writable.write(leb128Encode(leb128Length(0)));
+  writable.write(leb128Encode(0));
+}
+
+const syncBuf = new Uint8Array(5);
+const syncView = new DataView(syncBuf.buffer);
+
+function be16Encode(value: number): Uint8Array<ArrayBuffer> {
+  syncView.setInt16(0, value);
+  return syncBuf.slice(0, 2);
+}
+
+function leb128Encode(value: number): Uint8Array<ArrayBuffer> {
+  value >>>= 0;
+  const len = leb128Length(value);
+  for (let i = 0; i < len - 1; i++) {
+    syncBuf[i] = (value & 0x7f) | 0x80;
+    value >>>= 7;
+  }
+  syncBuf[len - 1] = value & 0x7f;
+  return syncBuf.slice(0, len);
+}
+
+function leb128Length(value: number): number {
+  value >>>= 0;
+  return value === 0 ? 1 : ((38 - clz32(value)) / 7) | 0;
+}
+
+async function readStatusResponse(readable: Readable): Promise<string> {
+  await takeVarInt21(readable);
+  if (await takeVarInt32(readable) !== 0) {
+    badProtocol();
+  }
+  const len = await takeVarInt32(readable);
+  if (len > 32767 * 3) {
+    badProtocol();
+  }
+  return (await readAll(readable, len)).toString();
+}
+
+async function takeVarInt21(readable: Readable): Promise<number> {
+  let result = 0;
+  for (let i = 0; i < 3; i++) {
+    const byte = await takeByte(readable);
+    result |= (byte & 0x7f) << (i * 7);
+    if (byte < 0x80) {
+      return result;
+    }
+  }
+  badProtocol();
+}
+
+async function takeVarInt32(readable: Readable): Promise<number> {
+  let result = 0;
+  for (let i = 0; i < 5; i++) {
+    const byte = await takeByte(readable);
+    result |= (byte & 0x7f) << (i * 7);
+    if (byte < 0x80) {
+      return result >>> 0;
+    }
+  }
+  badProtocol();
+}
+
+async function takeByte(readable: Readable): Promise<number> {
+  return (await readAll(readable, 1))[0];
+}
+
+async function readAll(
+  readable: Readable,
+  size: number,
+): Promise<Buffer<ArrayBuffer>> {
+  const buffer = await readShort(readable, size);
+  if (buffer.length !== size) {
+    badProtocol();
+  }
+  return buffer;
+}
+
+function readShort(
+  readable: Readable,
+  size: number,
+): Promise<Buffer<ArrayBuffer>> {
+  return new Promise((resolve) => {
+    const data = readable.read(size);
+    if (data !== null) {
+      resolve(data);
+      return;
+    }
+    const onReadable = () => {
+      const data = readable.read(size);
+      if (data !== null) {
+        readable.off("readable", onReadable);
+        readable.off("end", onEnd);
+        resolve(data);
+      }
+    };
+    const onEnd = () => {
+      readable.off("readable", onReadable);
+      readable.off("end", onEnd);
+      resolve(Buffer.alloc(0));
+    };
+    readable.on("readable", onReadable);
+    readable.on("end", onEnd);
   });
+}
+
+function badProtocol(): never {
+  throw new TypeError("Bad protocol");
 }
