@@ -149,27 +149,27 @@ function writeStatusRequest(writable: Writable): undefined {
   writable.write(leb128Encode(0));
 }
 
-const syncBuf = new Uint8Array(5);
-const syncView = new DataView(syncBuf.buffer);
-
-function be16Encode(value: number): Uint8Array<ArrayBuffer> {
-  syncView.setInt16(0, value);
-  return syncBuf.slice(0, 2);
+/** `value` must be an integer between 0 and 2¹⁶ − 1. */
+function be16Encode(value: number): Buffer<ArrayBuffer> {
+  const buf = Buffer.allocUnsafe(2);
+  buf.writeUInt16BE(value);
+  return buf;
 }
 
-function leb128Encode(value: number): Uint8Array<ArrayBuffer> {
-  value >>>= 0;
+/** `value` must be an integer between −2³¹ and 2³² − 1. */
+function leb128Encode(value: number): Buffer<ArrayBuffer> {
   const len = leb128Length(value);
+  const buf = Buffer.allocUnsafe(len);
   for (let i = 0; i < len - 1; i++) {
-    syncBuf[i] = (value & 0x7f) | 0x80;
+    buf[i] = (value & 0x7f) | 0x80;
     value >>>= 7;
   }
-  syncBuf[len - 1] = value & 0x7f;
-  return syncBuf.slice(0, len);
+  buf[len - 1] = value & 0x7f;
+  return buf;
 }
 
+/** `value` must be an integer between −2³¹ and 2³² − 1. */
 function leb128Length(value: number): number {
-  value >>>= 0;
   return value === 0 ? 1 : ((38 - clz32(value)) / 7) | 0;
 }
 
