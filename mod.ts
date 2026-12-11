@@ -182,7 +182,11 @@ async function readStatusResponse(readable: Readable): Promise<string> {
   if (len > 32767 * 3) {
     badProtocol();
   }
-  return (await readAll(readable, len)).toString();
+  const response = (await readAll(readable, len)).toString();
+  if (response.length > 32767) {
+    badProtocol();
+  }
+  return response;
 }
 
 async function takeVarInt21(readable: Readable): Promise<number> {
