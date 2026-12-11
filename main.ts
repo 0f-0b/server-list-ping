@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno serve --allow-import=jsr.io:443 --allow-net --allow-sys=networkInterfaces
+#!/usr/bin/env -S deno serve --no-prompt --allow-net
 
 import { serverListPing } from "./mod.ts";
 import { parseServerAddress, type ServerAddress } from "./server_address.ts";

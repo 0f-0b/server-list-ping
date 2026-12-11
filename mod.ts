@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import type { SrvRecord } from "node:dns";
-import { getServers, Resolver } from "node:dns/promises";
+import { getServers, Resolver, resolveSrv } from "node:dns/promises";
 import { Socket } from "node:net";
 import type { Readable, Writable } from "node:stream";
 
@@ -37,7 +37,6 @@ export interface ServerListPingOptions {
  * @returns A {@linkcode Promise} that fulfills with the JSON response.
  *
  * @tags allow-net
- * @tags allow-sys
  */
 export async function serverListPing(
   options: ServerListPingOptions,
@@ -62,7 +61,8 @@ export async function serverListPing(
           port = record.port;
         }
       } catch {
-        // ignored
+        // The vanilla client silently ignores all errors here; we do the same.
+        // Abort error will resurface later in `deadlineWithResolvers`.
       }
     }
   }
@@ -95,24 +95,30 @@ async function querySrv(
   signal: AbortSignal | undefined,
   name: string,
 ): Promise<SrvRecord[]> {
-  const resolver = new Resolver();
-  resolver.setServers(getServers());
   if (signal) {
     signal.throwIfAborted();
+    const resolver = new Resolver();
+    try {
+      resolver.setServers(getServers());
+    } catch {
+      // `getServers` can only fail (under Deno with a `NotCapable` error) if
+      // the default resolver has not been configured with custom DNS servers,
+      // in which case it is unnecessary to call `resolver.setServers`.
+    }
     const onAbort = () => resolver.cancel();
     signal.addEventListener("abort", onAbort);
     try {
       return await resolver.resolveSrv(name);
     } catch (e) {
       if ((e as { code?: string }).code === "ECANCELLED") {
-        signal.throwIfAborted();
+        throw signal.reason;
       }
       throw e;
     } finally {
       signal.removeEventListener("abort", onAbort);
     }
   }
-  return await resolver.resolveSrv(name);
+  return await resolveSrv(name);
 }
 
 function sendRequest(
