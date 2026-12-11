@@ -1,4 +1,5 @@
 {
+  "unstable": ["no-legacy-abort"],
   "name": "@ud2/server-list-ping",
   "exports": "./mod.ts",
   "imports": {
