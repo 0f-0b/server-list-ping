@@ -239,6 +239,10 @@ function readShort(
   size: number,
 ): Promise<Buffer<ArrayBuffer>> {
   return new Promise((resolve) => {
+    if (size === 0 || readable.readableEnded) {
+      resolve(Buffer.alloc(0));
+      return;
+    }
     const data = readable.read(size);
     if (data !== null) {
       resolve(data);
